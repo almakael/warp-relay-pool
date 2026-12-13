@@ -3,7 +3,10 @@
 // The relay already sees the upstream status of every proxied request, so it
 // can name the egress that is actually throttled instead of making keep-cold
 // probe to find out. Only state changes are written (the first 429 for a
-// (relay, model) pair inside a window, and the recovery that follows it), and
+// (relay, model) pair inside a window, the recovery that follows it, and a
+// periodic success heartbeat: a plain 200 is evidence the egress serves even
+// when nothing was throttled, and keep-cold uses it to outrank a probe that
+// the upstream gate refused on request shape. Every write still goes through
 // every write goes through tmp + rename because the deployment host runs on a
 // saturated 5400 rpm disk.
 import fs from "node:fs";
@@ -15,6 +18,7 @@ const RECOVERY = 200;
 export function createSignalWriter({
   file,
   windowMs = 300_000,
+  okMs = 60_000,
   maxRecords = 200,
   flushMs = 250,
   now = Date.now,
@@ -31,6 +35,7 @@ export function createSignalWriter({
 
   const pending = [];
   const throttled = new Map();
+  const lastOk = new Map();
   let timer = null;
   let loggedFailure = false;
 
@@ -114,13 +119,26 @@ export function createSignalWriter({
       if (since !== undefined && ts - since < window) return;
       track(key, ts);
       pending.push({ ts, relay, model, status: THROTTLE, retryAfter: Number(retryAfter) || null });
-    } else {
-      // Recovery only means something while the throttle state is live.
-      if (since === undefined || ts - since >= window) {
-        throttled.delete(key);
-        return;
-      }
+    } else if (since !== undefined && ts - since < window) {
+      // Recovery of a live throttle: always interesting.
       throttled.delete(key);
+      pending.push({ ts, relay, model, status: RECOVERY, retryAfter: null });
+    } else {
+      // A plain success with no throttle to recover from. Keep it cheap: one
+      // record per (relay, model) per okMs, so a busy client cannot flood the
+      // signal file.
+      throttled.delete(key);
+      if (!(okMs > 0)) return;
+      const prev = lastOk.get(key);
+      if (prev !== undefined && ts - prev < okMs) return;
+      lastOk.delete(key);
+      lastOk.set(key, ts);
+      if (lastOk.size > stateCap) {
+        for (const k of lastOk.keys()) {
+          if (lastOk.size <= stateCap) break;
+          lastOk.delete(k);
+        }
+      }
       pending.push({ ts, relay, model, status: RECOVERY, retryAfter: null });
     }
 

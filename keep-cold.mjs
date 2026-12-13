@@ -107,6 +107,8 @@
  *   LIVE_SIGNALS        1 = consume LIVE_SIGNAL_FILE (default 0)
  *   LIVE_SIGNAL_FILE    live 429/recovery records from server.mjs
  *                       (default .keep-cold/signals.json)
+ *   LIVE_OK_WINDOW_S    how long a live 200 outranks a probe 429 for the same
+ *                       relay+model (default 300, 0 disables the veto)
  *   PROBE_CONCURRENCY   relays probed in parallel (default 4, 1..64)
  *   KEEP_COLD_CLOCK_SKEW_S  test aid: now() = Date.now() + skew*1000 (default 0)
  *   DOCKER_BIN          docker binary (default docker)
@@ -466,6 +468,12 @@ const SAFE_FLOOR = Math.min(
 const EGRESS_SETTLE_S = envInt("EGRESS_SETTLE_S", 150);
 const ROTATE_SPACING_MS = envInt("ROTATE_SPACING_MS", 4000);
 const LIVE_SIGNALS = envInt("LIVE_SIGNALS", 0, { min: 0, max: 1 }) === 1;
+
+/** Live traffic outranks the synthetic probe: a real client request that a
+ * relay served with 200 inside this window proves the egress works, so a probe
+ * 429 for the same model is a property of the probe's request shape, not a
+ * throttle. 0 disables the veto. */
+const LIVE_OK_WINDOW_S = envInt("LIVE_OK_WINDOW_S", 300, { min: 0 });
 const PROBE_CONCURRENCY = envInt("PROBE_CONCURRENCY", 4, { min: 1, max: 64 });
 const CLOCK_SKEW_S = envInt("KEEP_COLD_CLOCK_SKEW_S", 0, { min: -Number.MAX_SAFE_INTEGER });
 const DOCKER_BIN = envFile("DOCKER_BIN", "docker");
@@ -1938,12 +1946,38 @@ async function classifyRelay(index, results, ctx) {
   return;
  }
 
+ // [fix] A real client 200 through this relay inside LIVE_OK_WINDOW_S proves
+ // the egress serves, so a probe 429 for the same model is an artifact of the
+ // probe's request shape, not a throttle. Without this, an upstream gate that
+ // refuses the probe shape parks the whole pool as quota-capped while clients
+ // keep getting 200s, and no rotation ever runs.
+ const vetoed = [];
+ if (LIVE_OK_WINDOW_S > 0) {
+  const at = now();
+  for (const r of failing) {
+   if (r.status !== 429) continue;
+   const seen = ctx.liveOk.get(`${index}|${r.model}`);
+   if (!Number.isFinite(seen) || at - seen > LIVE_OK_WINDOW_S * 1000) continue;
+   vetoed.push({ row: r, seen });
+  }
+  if (vetoed.length) {
+   const ageS = Math.round((at - Math.min(...vetoed.map((v) => v.seen))) / 1000);
+   log(`#${index} live 200 for ${vetoed.map((v) => v.row.model).join(", ")} ${ageS}s ago — probe 429 ignored (real traffic outranks the probe)`);
+  }
+ }
+ const effective = failing.filter((r) => !vetoed.some((v) => v.row === r));
+ if (effective.length === 0) {
+  // Everything that failed is a probe artifact: the relay is serving.
+  markClean(ctx, index);
+  return;
+ }
+
  const capped = [];
  const srvErr = [];
  const hot = [];
  const gateway = [];
  const other = [];
- for (const r of failing) {
+ for (const r of effective) {
   if (r.serverError) {
    if (ctx.serverErrCapped.has(r.model)) capped.push(r);
    else srvErr.push(r);
@@ -2123,6 +2157,7 @@ async function pass() {
 
  // ── live signals (phase 2 input, off by default) ──
  const signalHot = new Map();
+ const liveOk = new Map();
  if (LIVE_SIGNALS) {
   const signals = readSignals();
   if (signals) {
@@ -2140,6 +2175,9 @@ async function pass() {
      patchRelay(state, index, { dirty: true, last429: { model, ts: now() } });
      dirty.add(index);
     } else {
+     if (Number(sig.status) === 200 && typeof sig.model === "string" && sig.model) {
+      liveOk.set(`${index}|${sig.model}`, Number(sig.ts));
+     }
      patchRelay(state, index, cleanPatch());
      dirty.delete(index);
     }
@@ -2224,6 +2262,7 @@ async function pass() {
   hotRelays: new Map(),
   seRelays: new Map(),
   cappedOnly: [],
+  liveOk,
  };
  for (const [index, results] of [...probed.entries()].sort((a, b) => a[0] - b[0])) {
   await classifyRelay(index, results, ctx);
